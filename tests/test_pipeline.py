@@ -10,7 +10,7 @@ import pytest
 import main
 from src import config, investorgain_scraper, ipowatch_scraper, notifier, timing
 
-from .conftest import IST, IW_API, ig_html
+from .conftest import IST, IW_API, ig_api
 
 WORKFLOW = Path(__file__).resolve().parent.parent / ".github/workflows/daily_ipo.yml"
 
@@ -40,14 +40,14 @@ def feed(monkeypatch, today, *, ig=None, iw=None):
     def ig_fetch(url, **_):
         if isinstance(ig, Exception):
             raise ig
-        return ig if ig is not None else ig_html(today)
+        return ig if ig is not None else ig_api(today)
 
     def iw_fetch(url, **_):
         if isinstance(iw, Exception):
             raise iw
         return iw if iw is not None else IW_API
 
-    monkeypatch.setattr(investorgain_scraper, "fetch_html", ig_fetch)
+    monkeypatch.setattr(investorgain_scraper, "http_get_json", ig_fetch)
     monkeypatch.setattr(ipowatch_scraper, "http_get_json", iw_fetch)
 
 
@@ -173,7 +173,7 @@ def test_ipowatch_can_be_disabled(monkeypatch, sent, today):
     feed(monkeypatch, today, iw=AssertionError("IPO Watch must not be called"))
     monkeypatch.setattr(config, "IPOWATCH_ENABLED", False)
     assert main.main([]) == main.EXIT_OK
-    assert "IPO Watch GMP: Not listed" in sent[0]
+    assert "IPO Watch GMP" not in sent[0]       # line hidden when the source is off
     assert "unavailable" not in sent[0]
 
 
@@ -221,3 +221,40 @@ def test_partial_delivery_still_marks_day_sent(monkeypatch, today):
     monkeypatch.setattr(notifier, "send_whatsapp", partial)
     assert main.main([]) == main.EXIT_FALLBACK
     assert Path(".state/sent").exists()  # no duplicate from the backup cron
+
+
+# --------------------------------------------------------------- InvestorGain without GMP
+
+
+def test_gmp_field_gone_sends_closing_list_without_gmp(monkeypatch, sent, today):
+    payload = ig_api(today)
+    for row in payload["reportTableData"]:
+        del row["~gmp_percent_calc"]
+    freeze(monkeypatch, "13:31")
+    feed(monkeypatch, today, ig=payload, iw=AssertionError("no GMP -> no IPO Watch call"))
+    assert main.main([]) == main.EXIT_OK
+    msg = sent[0]
+    assert "GMP not available" in msg
+    for name in ("Alpha Cement Industries Ltd", "Beta Logistics Limited", "Delta Pharma Ltd",
+                 "Epsilon Agro"):
+        assert name in msg                      # every IPO closing today, no threshold
+    assert "Gamma Foods" not in msg            # closes another day
+    assert "- Price: ₹114" in msg and "- Subscription: 120.5x" in msg
+    assert "InvestorGain GMP" not in msg and "IPO Watch GMP" not in msg
+
+
+def test_ipowatch_line_hidden_when_disabled(monkeypatch, sent, today):
+    monkeypatch.setattr(config, "IPOWATCH_ENABLED", False)
+    freeze(monkeypatch, "13:31")
+    feed(monkeypatch, today, iw=AssertionError("disabled"))
+    assert main.main([]) == main.EXIT_OK
+    assert "InvestorGain GMP: ₹55 (48.25%)" in sent[0]
+    assert "IPO Watch GMP" not in sent[0]
+    assert "- Subscription: 120.5x" in sent[0]
+
+
+def test_investorgain_api_down_reports_and_fails(monkeypatch, sent, today):
+    freeze(monkeypatch, "13:31")
+    feed(monkeypatch, today, ig={"msg": 0, "error": "blocked"})
+    assert main.main([]) == main.EXIT_FAIL
+    assert "InvestorGain could not be read" in sent[0]

@@ -6,9 +6,12 @@ parser extracted from it, and the reason each row passed or failed the filter �
 so you can put this terminal window next to the website and compare.
 
     python verify.py                    # fetch both sites live and audit
-    python verify.py --save             # also save raw HTML + CSV to debug/
+    python verify.py --save             # also save raw JSON + CSV to debug/
     python verify.py --date 2026-08-20  # audit against a different "today"
-    python verify.py --offline          # re-parse previously saved HTML (no network)
+    python verify.py --offline          # re-parse previously saved JSON (no network)
+
+IPO Watch is only queried when IPOWATCH_ENABLED=true (it counts toward the
+daily limit).
 """
 
 from __future__ import annotations
@@ -26,14 +29,14 @@ from src import ipowatch_scraper as iw
 from src.config import (
     DEBUG_DIR,
     FUZZY_THRESHOLD,
-    INVESTORGAIN_URL,
     IPOWATCH_API_URL,
+    IPOWATCH_ENABLED,
     IPOWATCH_URL,
     MIN_GMP_PCT_MAINBOARD,
     MIN_GMP_PCT_SME,
 )
 from src.formatter import build_message
-from src.utils import fetch_html, http_get_json, today_ist
+from src.utils import http_get_json, today_ist
 
 GREEN, RED, YELLOW, DIM, BOLD, RESET = (
     "\033[92m", "\033[91m", "\033[93m", "\033[2m", "\033[1m", "\033[0m"
@@ -62,24 +65,6 @@ def num(value: Optional[float]) -> str:
 # --------------------------------------------------------------------------- #
 # Loading
 # --------------------------------------------------------------------------- #
-
-
-def load_html(name: str, url: str, *, offline: bool, save: bool,
-              use_browser: Optional[bool] = None) -> str:
-    path = DEBUG_DIR / f"{name}.html"
-    if offline:
-        if not path.exists():
-            sys.exit(f"{RED}No saved HTML at {path}. Run once with --save first.{RESET}")
-        print(f"{DIM}Reading saved HTML from {path}{RESET}")
-        return path.read_text(encoding="utf-8")
-
-    html = fetch_html(url, use_browser=use_browser)
-    print(f"{DIM}Fetched {len(html):,} bytes from {url}{RESET}")
-    if save:
-        DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text(html, encoding="utf-8")
-        print(f"{DIM}Saved raw HTML to {path} — open it in a browser to inspect{RESET}")
-    return html
 
 
 def load_ipowatch(*, offline: bool, save: bool) -> list[dict[str, Any]]:
@@ -120,38 +105,35 @@ def write_csv(name: str, rows: list[dict[str, Any]], fields: list[str]) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Section 1: how the table was interpreted
+# Section 1: InvestorGain API
 # --------------------------------------------------------------------------- #
 
 
-def audit_columns(html: str) -> bool:
-    title("1. TABLE DETECTION — did we read the right columns?")
-    info = ig.describe_columns(html)
+def load_investorgain(target: dt.date, *, offline: bool,
+                      save: bool) -> tuple[list[dict[str, Any]], bool]:
+    """InvestorGain rows from its JSON API (or the copy saved by --save)."""
+    import json
 
-    if not info["found"]:
-        print(f"{RED}✗ No GMP table found in the HTML.{RESET}")
-        print("  Either the layout changed or the table is rendered by JavaScript.")
-        print("  Run with --save and open debug/investorgain.html: if the table is")
-        print("  missing there too, you need USE_PLAYWRIGHT=true (see README).")
-        return False
-
-    print(f"Rows in table:      {info['row_count']}")
-    print(f"Headers found:      {info['headers']}\n")
-    print(f"{'Our field':<14}{'→ Column #':<12}{'Header text'}")
-    print(hr("·"))
-    for field in ("name", "price", "gmp", "est_listing", "close", "open"):
-        idx = info["mapping"].get(field)
-        if idx is None:
-            flag = RED if field in ("name", "gmp", "close") else YELLOW
-            print(f"{flag}{field:<14}{'NOT FOUND':<12}{RESET}")
-        else:
-            header = info["headers"][idx] if idx < len(info["headers"]) else "?"
-            print(f"{GREEN}{field:<14}{RESET}{idx:<12}{header}")
-
-    print(f"\n{BOLD}CHECK:{RESET} each 'Our field' must line up with the column of the")
-    print("same meaning on the website. If 'gmp' points at the Est. Listing column,")
-    print("every number below will be wrong.")
-    return True
+    path = DEBUG_DIR / "investorgain.json"
+    if offline:
+        if not path.exists():
+            sys.exit(f"{RED}No saved JSON at {path}. Run once with --save first.{RESET}")
+        print(f"{DIM}Reading saved JSON from {path}{RESET}")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    else:
+        url = ig.api_url(target)
+        payload = http_get_json(url, referer="https://www.investorgain.com/")
+        print(f"{DIM}Fetched {url}{RESET}")
+        if save:
+            DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding="utf-8")
+            print(f"{DIM}Saved raw JSON to {path}{RESET}")
+    rows, gmp_ok = ig.parse_api(payload)
+    title("1. INVESTORGAIN API")
+    print(f"Rows: {len(rows)}   GMP field: "
+          + (f"{GREEN}present{RESET}" if gmp_ok else
+             f"{RED}MISSING — alert will be sent without GMP{RESET}"))
+    return rows, gmp_ok
 
 
 # --------------------------------------------------------------------------- #
@@ -173,10 +155,9 @@ def verdict(row: dict[str, Any], target: dt.date) -> tuple[str, str]:
     return GREEN, f"✅ SELECTED (> {limit:.0f}%)"
 
 
-def audit_investorgain(html: str, target: dt.date) -> list[dict[str, Any]]:
-    rows = ig.parse_rows(html)
-
-    title(f"2. INVESTORGAIN — all {len(rows)} rows (raw text → extracted value)")
+def audit_investorgain(rows: list[dict[str, Any]], target: dt.date,
+                       gmp_ok: bool) -> list[dict[str, Any]]:
+    title(f"2. INVESTORGAIN — all {len(rows)} rows (raw value → extracted value)")
     print(
         f"{'Company':<28}{'Type':<11}{'Price':<8}{'GMP':<8}{'GMP%':<8}"
         f"{'Open':<10}{'Close':<10}{'→Parsed':<12}Verdict"
@@ -195,7 +176,7 @@ def audit_investorgain(html: str, target: dt.date) -> list[dict[str, Any]]:
             f"{parsed_close:<12}{note}{RESET}"
         )
 
-    selected = ig.filter_rows(rows, target_date=target)
+    selected = ig.filter_rows(rows, target_date=target, require_gmp=gmp_ok)
     print(hr())
     print(f"Today (IST target date): {BOLD}{target.strftime('%d-%b-%Y')}{RESET}")
     sme = sum(1 for r in selected if (r.get("exchange") or "") == "SME")
@@ -207,9 +188,8 @@ def audit_investorgain(html: str, target: dt.date) -> list[dict[str, Any]]:
 
     print(f"\n{BOLD}CHECK:{RESET}")
     print("  • The Type column says SME for SME/BSE-SME/NSE-SME rows only")
-    print("  • Company names are clean, with no trailing 'IPO O' badge")
-    print("  • The Open and Close cells are NOT swapped — compare to the website")
-    print("  • GMP% ≈ the gain % the site itself shows in Est. Listing")
+    print("  • Open/Close dates match investorgain.com's live IPO list")
+    print("  • GMP is rebuilt from the API's GMP % (site no longer shows GMP)")
     print("  • No 'FAIL' in the →Parsed close column")
     return rows
 
@@ -262,7 +242,7 @@ def audit_ipowatch(entries: list[dict[str, Any]],
 
 
 def audit_message(selected: list[dict[str, Any]], entries: list[dict[str, Any]],
-                  target: dt.date) -> None:
+                  target: dt.date, gmp_ok: bool) -> None:
     enriched: list[dict[str, Any]] = []
     for row in selected:
         match, _ = iw.best_match(row["normalized_name"], entries)
@@ -275,7 +255,8 @@ def audit_message(selected: list[dict[str, Any]], entries: list[dict[str, Any]],
         )
 
     title("5. MESSAGE THAT WOULD BE SENT (nothing was actually sent)")
-    print(build_message(enriched, target))
+    print(build_message(enriched, target, gmp_available=gmp_ok,
+                        show_ipowatch=IPOWATCH_ENABLED))
 
 
 # --------------------------------------------------------------------------- #
@@ -298,23 +279,24 @@ def main() -> int:
 
     print(f"{BOLD}IPO DATA AUDIT{RESET}  ({'offline' if args.offline else 'live fetch'})")
 
-    ig_html = load_html("investorgain", INVESTORGAIN_URL, offline=args.offline, save=args.save)
-    if not audit_columns(ig_html):
-        return 1
-
-    rows = audit_investorgain(ig_html, target)
-    selected = ig.filter_rows(rows, target_date=target)
+    rows, gmp_ok = load_investorgain(target, offline=args.offline, save=args.save)
+    rows = audit_investorgain(rows, target, gmp_ok)
+    selected = ig.filter_rows(rows, target_date=target, require_gmp=gmp_ok)
     if args.save:
         write_csv("investorgain", rows,
                   ["name", "raw_price", "issue_price", "raw_gmp", "ig_gmp",
-                   "ig_gmp_pct", "raw_close", "close_date"])
+                   "ig_gmp_pct", "raw_close", "close_date", "subscription"])
 
-    entries = audit_ipowatch(load_ipowatch(offline=args.offline, save=args.save), selected)
-    if args.save:
-        write_csv("ipowatch", entries,
-                  ["name", "raw_gmp", "gmp", "raw_price", "price", "gmp_pct"])
+    entries: list[dict[str, Any]] = []
+    if IPOWATCH_ENABLED and gmp_ok:
+        entries = audit_ipowatch(load_ipowatch(offline=args.offline, save=args.save), selected)
+        if args.save:
+            write_csv("ipowatch", entries,
+                      ["name", "raw_gmp", "gmp", "raw_price", "price", "gmp_pct"])
+    else:
+        print(f"\n{DIM}IPO Watch skipped (IPOWATCH_ENABLED is false or no GMP today).{RESET}")
 
-    audit_message(selected, entries, target)
+    audit_message(selected, entries, target, gmp_ok)
     print(f"\n{DIM}No WhatsApp message was sent and the production DB was untouched.{RESET}")
     return 0
 

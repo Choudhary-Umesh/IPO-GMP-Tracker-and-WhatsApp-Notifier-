@@ -26,13 +26,23 @@ IST = ZoneInfo("Asia/Kolkata")
 #   v1.0 - single 15% GMP threshold for every IPO
 #   v2.0 - per-type thresholds (SME 40% / Mainboard 15%), cleaned company names
 #   v3.0 - exact-time trigger, WhatsApp-first provider, Meta Cloud API, no silent failures
-APP_VERSION = "3.0"
+#   v4.0 - InvestorGain JSON API (GMP no longer on its pages); alert still goes out without GMP
+APP_VERSION = "4.0"
 
 # --------------------------------------------------------------------------- #
 # Data sources
 # --------------------------------------------------------------------------- #
 INVESTORGAIN_URL = os.getenv(
     "INVESTORGAIN_URL", "https://www.investorgain.com/report/ipo-gmp-live/331/"
+)
+# Since 17 Dec 2026 (after SEBI's GMP advisories) InvestorGain no longer shows
+# GMP on its pages. Its live IPO list is built from this JSON endpoint, which
+# still carries a GMP % field ("~gmp_percent_calc"). {month}/{year}/{fy} are
+# filled from today's date; the live list ignores them today but they are kept
+# in the same shape the site itself requests.
+INVESTORGAIN_API_URL = os.getenv(
+    "INVESTORGAIN_API_URL",
+    "https://webnodejs.investorgain.com/cloud/v2/report/data-read/331/1/{month}/{year}/{fy}/0/all",
 )
 # IPO Watch moved to ipowatch.live (Oct 2026). Its GMP table is rendered in the
 # browser from this JSON endpoint, so we read the JSON directly: one small GET,
@@ -44,7 +54,9 @@ IPOWATCH_API_URL = os.getenv(
     "IPOWATCH_API_URL", "https://ipowatch.live/server/api/ipo/GetIpoGMPHistory"
 )
 # Set IPOWATCH_ENABLED=false to skip the IPO Watch cross-check entirely.
-IPOWATCH_ENABLED = os.getenv("IPOWATCH_ENABLED", "true").lower() in {"1", "true", "yes"}
+# Off by default since Dec 2026: ipowatch.live's GMP API now answers 404 and its
+# GMP table stopped updating in early November.
+IPOWATCH_ENABLED = os.getenv("IPOWATCH_ENABLED", "false").lower() in {"1", "true", "yes"}
 # At most this many requests to ipowatch.live per IST day (0 = no limit). The
 # count lives in IPOWATCH_QUOTA_FILE, which the workflow carries between runs
 # via the Actions cache, so manual test runs can't hammer the site.

@@ -18,13 +18,19 @@ from typing import Any, Optional
 from bs4 import BeautifulSoup
 
 from . import db
-from .config import INVESTORGAIN_URL, MIN_GMP_PCT_MAINBOARD, MIN_GMP_PCT_SME
+from .config import (
+    INVESTORGAIN_API_URL,
+    INVESTORGAIN_URL,
+    MIN_GMP_PCT_MAINBOARD,
+    MIN_GMP_PCT_SME,
+)
 from .utils import (
     clean_display_name,
     detect_exchange,
     compute_gmp_pct,
     dump_debug_html,
     fetch_html,
+    http_get_json,
     normalize_name,
     parse_amount,
     parse_close_date,
@@ -174,6 +180,90 @@ def parse_rows(html: str) -> list[dict[str, Any]]:
     return rows
 
 
+# --------------------------------------------------------------------------- #
+# JSON API (live source since Dec 2026)
+# --------------------------------------------------------------------------- #
+
+GMP_FIELD = "~gmp_percent_calc"
+
+
+def api_url(day: Optional[dt.date] = None) -> str:
+    day = day or today_ist()
+    start = day.year if day.month >= 4 else day.year - 1   # Indian financial year
+    fy = f"{start}-{(start + 1) % 100:02d}"
+    return INVESTORGAIN_API_URL.format(month=day.month, year=day.year, fy=fy)
+
+
+def _float(value: Any) -> Optional[float]:
+    try:
+        number = float(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    return number
+
+
+def _iso_date(value: Any) -> Optional[dt.date]:
+    try:
+        return dt.date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
+def parse_api(payload: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Turn the data-read JSON into rows. Returns (rows, gmp_available).
+
+    gmp_available is False when no row carries the GMP % field any more, i.e.
+    InvestorGain has stopped sending it; the pipeline then sends the list of
+    IPOs closing today without GMP instead of failing."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("reportTableData"), list):
+        raise RuntimeError(f"Unexpected InvestorGain API response: {str(payload)[:200]}")
+
+    rows: list[dict[str, Any]] = []
+    gmp_seen = False
+    for item in payload["reportTableData"]:
+        if not isinstance(item, dict):
+            continue
+        raw_name = str(item.get("~ipo_name") or "").strip()
+        if not raw_name:
+            continue
+        price = _float(item.get("Price (₹)"))
+        price = price if price and price > 0 else None
+        pct = _float(item.get(GMP_FIELD)) if GMP_FIELD in item else None
+        gmp_seen = gmp_seen or pct is not None
+        # The API only carries GMP %, rounded to 2 decimals; GMP itself is quoted
+        # in steps of ₹0.50, so rebuild it and snap to the nearest 0.50.
+        gmp = round(pct * price / 100 * 2) / 2 if pct is not None and price else None
+        category = str(item.get("~IPO_Category") or item.get("~ipo_category1") or "")
+        sub = str(item.get("Sub") or "").strip()
+        rows.append(
+            {
+                "name": clean_display_name(raw_name),
+                "raw_name": raw_name,
+                "normalized_name": normalize_name(raw_name),
+                "issue_price": price,
+                "ig_gmp": gmp,
+                "ig_gmp_pct": pct,
+                "close_date": _iso_date(item.get("~Srt_Close")),
+                "exchange": "SME" if category.upper() == "SME" else "Mainboard",
+                "subscription": sub if sub and sub != "-" else None,
+                "status": item.get("~ipo_status1"),
+                # raw values, for verify.py
+                "raw_price": str(item.get("Price (₹)", "")),
+                "raw_gmp": str(item.get(GMP_FIELD, "")),
+                "raw_close": str(item.get("Close", "")),
+                "raw_open": str(item.get("Open", "")),
+            }
+        )
+    log.info("Parsed %s row(s) from the InvestorGain API (GMP field %s)",
+             len(rows), "present" if gmp_seen else "MISSING")
+    return rows, gmp_seen
+
+
+def fetch_api_rows(day: Optional[dt.date] = None) -> tuple[list[dict[str, Any]], bool]:
+    payload = http_get_json(api_url(day), referer="https://www.investorgain.com/")
+    return parse_api(payload)
+
+
 def threshold_for(exchange: Optional[str]) -> float:
     """SME issues need a much higher GMP to be worth flagging than mainboard ones."""
     return MIN_GMP_PCT_SME if (exchange or "").upper() == "SME" else MIN_GMP_PCT_MAINBOARD
@@ -183,14 +273,20 @@ def filter_rows(
     rows: list[dict[str, Any]],
     *,
     target_date: Optional[dt.date] = None,
+    require_gmp: bool = True,
 ) -> list[dict[str, Any]]:
     """Apply the business rules: closing today AND GMP% above the threshold for
-    that listing type (SME and mainboard are judged on different scales)."""
+    that listing type (SME and mainboard are judged on different scales).
+    With require_gmp=False (no GMP available at all) every IPO closing today is kept."""
     target = target_date or today_ist()
     kept: list[dict[str, Any]] = []
 
     for row in rows:
         if row["close_date"] != target:
+            continue
+        if not require_gmp:
+            log.info("Selected %s [%s] — closes today (no GMP filter)", row["name"], row.get("exchange"))
+            kept.append(row)
             continue
         limit = threshold_for(row.get("exchange"))
         pct = row.get("ig_gmp_pct")
@@ -212,16 +308,22 @@ def filter_rows(
     return kept
 
 
-def run(*, target_date: Optional[dt.date] = None, persist: bool = True) -> list[dict[str, Any]]:
-    """Full Step 1: fetch -> parse -> filter -> store in SQLite."""
-    html = fetch_html(INVESTORGAIN_URL)
-    all_rows = parse_rows(html)
+def run_with_status(
+    *, target_date: Optional[dt.date] = None, persist: bool = True
+) -> tuple[list[dict[str, Any]], bool]:
+    """Full Step 1: fetch API -> filter -> store in SQLite.
+    Returns (selected rows, gmp_available)."""
+    all_rows, gmp_ok = fetch_api_rows(target_date)
     if not all_rows:
-        dump_debug_html("investorgain_empty", html)
-    matches = filter_rows(all_rows, target_date=target_date)
+        raise RuntimeError("InvestorGain API returned no IPO rows")
+    matches = filter_rows(all_rows, target_date=target_date, require_gmp=gmp_ok)
     if persist:
         db.save_candidates(matches)
-    return matches
+    return matches, gmp_ok
+
+
+def run(*, target_date: Optional[dt.date] = None, persist: bool = True) -> list[dict[str, Any]]:
+    return run_with_status(target_date=target_date, persist=persist)[0]
 
 
 if __name__ == "__main__":  # manual debugging: python -m src.investorgain_scraper

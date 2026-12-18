@@ -42,6 +42,23 @@ def ig_html(today: dt.date) -> str:
 """
 
 
+def ig_api(today: dt.date) -> dict:
+    """InvestorGain data-read JSON (shape as of Dec 2026) for the same IPOs as
+    ig_html(): Alpha (SME, 48%) and Delta (mainboard, 23%) qualify today."""
+    def row(name, cat, price, sub, pct, close):
+        return {"~ipo_name": name, "~IPO_Category": cat, "Price (₹)": price, "Sub": sub,
+                "~gmp_percent_calc": pct, "~Srt_Close": close.isoformat(),
+                "Close": d(close), "Open": d(close - dt.timedelta(days=2)), "~ipo_status1": "O"}
+    later = today + dt.timedelta(days=2)
+    return {"msg": 1, "totalRecords": 5, "reportTableData": [
+        row("Alpha Cement Industries Ltd", "SME", "114", "120.5x", "48.25", today),
+        row("Beta Logistics Limited", "IPO", "200", "1.2x", "5.00", today),
+        row("Gamma Foods & Beverages", "IPO", "95", "-", "31.58", later),
+        row("Delta Pharma Ltd", "IPO", "1080", "3.4x", "23.15", today),
+        row("Epsilon Agro", "SME", "50", "-", "20.00", today),
+    ]}
+
+
 IW_HTML = """
 <html><body>
 <table><tr><th>Current IPO</th><th>IPO GMP</th><th>Price</th><th>Listing Gain</th></tr>
@@ -92,6 +109,7 @@ def isolated(tmp_path, monkeypatch):
                  "FALLBACK_PROVIDER"):
         monkeypatch.setattr(config, name, "")
     monkeypatch.setattr(config, "WHATSAPP_PROVIDER", "auto")
+    monkeypatch.setattr(config, "IPOWATCH_ENABLED", True)  # tests below cover the cross-check
     monkeypatch.setattr("time.sleep", lambda *_: None)
     for var in ("GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"):
         monkeypatch.delenv(var, raising=False)

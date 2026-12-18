@@ -146,7 +146,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     # ------------------------------------------------------------ Step 1
     db.init_db(reset=True)
     try:
-        candidates = investorgain_scraper.run(target_date=run_date)
+        candidates, gmp_ok = investorgain_scraper.run_with_status(target_date=run_date)
     except Exception as exc:  # noqa: BLE001
         log.exception("STEP 1 failed")
         cause = f" (cause: {type(exc.__cause__).__name__}: {exc.__cause__})" if exc.__cause__ else ""
@@ -161,10 +161,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
         gh_summary(f"### ❌ Step 1 failed\n```\n{exc}\n```")
         return EXIT_FAIL
     log.info("STEP 1 complete: %s candidate(s)", len(candidates))
-    gh_annotate("notice", "InvestorGain", f"{len(candidates)} IPO(s) closing {run_date} above threshold")
+    if gmp_ok:
+        gh_annotate("notice", "InvestorGain",
+                    f"{len(candidates)} IPO(s) closing {run_date} above threshold")
+    else:
+        gh_annotate("warning", "InvestorGain GMP missing",
+                    f"GMP field gone from the API; sending {len(candidates)} IPO(s) "
+                    f"closing {run_date} without GMP")
 
     # ------------------------------------------------------------ Step 2
-    if candidates and not config.IPOWATCH_ENABLED:
+    if candidates and not gmp_ok:
+        log.info("STEP 2 skipped: no GMP to cross-check today")
+    elif candidates and not config.IPOWATCH_ENABLED:
         log.info("STEP 2 skipped: IPOWATCH_ENABLED is false")
     elif candidates:
         try:
@@ -191,7 +199,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
     send_time = now_ist()
     banner = None if args.date else timing.lateness_banner(
         send_time, config.SEND_DEADLINE, config.SUBSCRIPTION_CUTOFF)
-    message = build_message(rows, run_date, run_time=send_time, banner=banner, notes=notes)
+    message = build_message(rows, run_date, run_time=send_time, banner=banner, notes=notes,
+                            gmp_available=gmp_ok, show_ipowatch=config.IPOWATCH_ENABLED)
     log.info("Message built (%s chars, %s IPO(s))", len(message), len(rows))
 
     if not rows and not config.SEND_WHEN_EMPTY and not args.dry_run:

@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS ipos (
     ig_gmp_pct       REAL,
     close_date       TEXT,
     exchange         TEXT,
+    subscription     TEXT,
     iw_name          TEXT,
     iw_gmp           REAL,
     iw_gmp_pct       REAL,
@@ -67,15 +68,16 @@ def save_candidates(rows: list[dict[str, Any]], db_path: Path | str = DB_PATH) -
 
     sql = """
     INSERT INTO ipos (name, normalized_name, issue_price, ig_gmp, ig_gmp_pct,
-                      close_date, exchange)
+                      close_date, exchange, subscription)
     VALUES (:name, :normalized_name, :issue_price, :ig_gmp, :ig_gmp_pct,
-            :close_date, :exchange)
+            :close_date, :exchange, :subscription)
     ON CONFLICT(name) DO UPDATE SET
         issue_price = excluded.issue_price,
         ig_gmp      = excluded.ig_gmp,
         ig_gmp_pct  = excluded.ig_gmp_pct,
         close_date  = excluded.close_date,
-        exchange    = excluded.exchange;
+        exchange    = excluded.exchange,
+        subscription = excluded.subscription;
     """
     payload = [
         {
@@ -86,6 +88,7 @@ def save_candidates(rows: list[dict[str, Any]], db_path: Path | str = DB_PATH) -
             "ig_gmp_pct": r.get("ig_gmp_pct"),
             "close_date": r["close_date"].isoformat() if r.get("close_date") else None,
             "exchange": r.get("exchange"),
+            "subscription": r.get("subscription"),
         }
         for r in rows
     ]

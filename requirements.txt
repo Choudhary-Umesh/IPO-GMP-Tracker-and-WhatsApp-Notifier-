@@ -11,5 +11,5 @@ rapidfuzz==3.9.7
 # --- Local development only (GitHub Actions injects real env vars) ------
 python-dotenv==1.0.1
 
-# --- Headless browser fallback (used when USE_PLAYWRIGHT=true) ---
-playwright==1.47.0
+# Playwright is no longer needed: both sources are read as JSON (Dec 2026).
+# Install it yourself (pip install playwright) only to use USE_PLAYWRIGHT=true.

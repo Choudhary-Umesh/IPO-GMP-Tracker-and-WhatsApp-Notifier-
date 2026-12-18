@@ -11,6 +11,16 @@ second site, and sends **one message before 2:00 PM IST**.
 
 Runs entirely on GitHub Actions — nothing runs on your computer.
 
+> **Dec 2026 — GMP sources changed (v4.0).** After SEBI's advisories of 23 Nov and
+> 16 Dec 2026 asking that GMP not be published, InvestorGain removed GMP from its
+> pages (from 17 Dec every run failed with "No GMP table found") and ipowatch.live's
+> GMP API went 404. The pipeline now reads InvestorGain's live-IPO **JSON API**, which
+> still carries a GMP % field. If InvestorGain drops that field too, the alert does
+> **not** fail: it lists every IPO closing today with price and subscription, marked
+> "GMP not available", and the run shows a "GMP missing" warning. IPO Watch is off
+> by default (`IPOWATCH_ENABLED=false`). GMP is unofficial and unregulated — treat it
+> as a hint, not advice.
+
 ---
 
 ## 🩹 What was broken (fixed in v3.0)
@@ -36,8 +46,9 @@ Runs entirely on GitHub Actions — nothing runs on your computer.
                                                   │
                                                   ▼
                        notify job  (one at a time · skip if today already sent)
-   STEP 1  investorgain.com  → close date == today (IST) AND GMP% > threshold → SQLite
-   STEP 2  ipowatch.live API → fuzzy-match names → enrich SQLite (optional; failure ≠ fatal)
+   STEP 1  InvestorGain API  → close date == today (IST) AND GMP% > threshold → SQLite
+           (no GMP in the API → every IPO closing today, without GMP)
+   STEP 2  ipowatch.live API → fuzzy-match names → enrich SQLite (off by default)
    STEP 3  build message     → WhatsApp (Meta / CallMeBot / Twilio) → fallback channel
            mark today as sent · step summary · logs uploaded as artifact
            on failure → alert message with the run link
@@ -53,7 +64,7 @@ Runs entirely on GitHub Actions — nothing runs on your computer.
 ├── src/
 │   ├── config.py            # every setting comes from env vars / .env
 │   ├── timing.py            # send window, backup gate, late banner (pure functions)
-│   ├── investorgain_scraper.py   # STEP 1
+│   ├── investorgain_scraper.py   # STEP 1 (InvestorGain JSON API)
 │   ├── ipowatch_scraper.py       # STEP 2 (ipowatch.live JSON API)
 │   ├── formatter.py              # message layout
 │   ├── notifier.py               # STEP 3: providers, retry, fallback
@@ -146,9 +157,8 @@ Repo → **Settings → Secrets and variables → Actions**.
 | `SEND_WHEN_EMPTY` | `true` | send a "nothing today" message so you know it ran |
 | `SEND_DEADLINE` | `14:00` | later than this, the message gets a "delayed" banner |
 | `FUZZY_THRESHOLD` | `80` | name-match strictness |
-| `IPOWATCH_ENABLED` | `true` | `false` skips the IPO Watch cross-check |
+| `IPOWATCH_ENABLED` | `false` | `true` turns the IPO Watch cross-check back on (its API answered 404 in Dec 2026) |
 | `IPOWATCH_DAILY_LIMIT` | `5` | Max requests to ipowatch.live per IST day across all runs (cron, cron-job.org, manual, dry-run, `verify.py`). The 6th run that day sends the alert without IPO Watch and says so. `0` = no limit. |
-| `USE_PLAYWRIGHT` | `false` | `true` renders InvestorGain in headless Chromium (needed: its table is built by JavaScript; currently set to `true`). IPO Watch never needs it. |
 
 > Locally (`.env`) the same setting is called `WHATSAPP_PROVIDER`.
 
@@ -219,7 +229,8 @@ Exit codes: `0` ok · `1` failed · `3` delivered only via the fallback channel.
 | `Meta WhatsApp rejected … HTTP 401` | Token expired — use a system-user permanent token. |
 | Meta accepted but nothing arrived | Template not approved/paused, wrong language code, or (test number) recipient not verified. Without `META_WA_TEMPLATE`, text is only delivered within 24 h of you messaging the business number. |
 | `CallMeBot rejected the message: APIKey is invalid` | Redo the CallMeBot activation; phone must include `+91`. |
-| "InvestorGain could not be read" message | Site down or layout changed. Download the `run-<id>` artifact (logs + HTML). If the table is missing from the HTML, set `USE_PLAYWRIGHT=true`. |
+| "InvestorGain could not be read" message | The InvestorGain API failed or changed. The run page shows the exact error ("InvestorGain failed" annotation). Open `https://www.investorgain.com/report/ipo-gmp-live/331/`, check the browser's network tab for the `data-read/331/...` request, and update `INVESTORGAIN_API_URL` if it moved. |
+| Message says "GMP not available" | InvestorGain no longer sends GMP %; the alert lists every IPO closing today instead. Nothing to fix unless a new GMP source is added. |
 | "IPO Watch cross-check unavailable" | ipowatch.live API failed or changed shape; InvestorGain data was still sent. Check `https://ipowatch.live/server/api/ipo/GetIpoGMPHistory` in a browser; run `python verify.py --save` to see what was parsed. |
 | Schedules stopped after ~2 months | GitHub disables schedules in idle repos; keep `keepalive.yml` enabled. |
 
@@ -230,10 +241,15 @@ Exit codes: `0` ok · `1` failed · `3` delivered only via the fallback channel.
 * GMP is unofficial grey-market data — a signal to look, not investment advice.
 * Each site is fetched once per run. Please respect their terms of use.
 * **Sources.** InvestorGain is the primary source (its `robots.txt` allows crawling).
+  Since Dec 2026 it no longer shows GMP on its pages; the pipeline reads the GMP %
+  that its live-IPO JSON endpoint still returns
+  (`webnodejs.investorgain.com/cloud/v2/report/data-read/331/...`), one request per run.
+  That field is undocumented and may disappear at any time — the fallback above covers it.
   IPO Watch moved from ipowatch.in to **ipowatch.live** in Oct 2026; its GMP table is
   rendered from the JSON endpoint `GET /server/api/ipo/GetIpoGMPHistory`, which the
   pipeline reads directly (one request per run, no headless browser). Note that
   ipowatch.live's `robots.txt` disallows all automated access (`Disallow: /`); it is
   used here at the owner's choice for personal use, capped at
   `IPOWATCH_DAILY_LIMIT` (default 5) requests per day, each sent once with no retry. Set the
-  repo variable `IPOWATCH_ENABLED=false` to stop using it.
+  repo variable `IPOWATCH_ENABLED=true` to use it again (off by default since its API
+  started answering 404 in Dec 2026).

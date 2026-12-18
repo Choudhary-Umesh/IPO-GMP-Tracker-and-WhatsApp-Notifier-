@@ -87,3 +87,35 @@ def test_ipowatch_live_real_response():
     assert jio["gmp"] == 245 and jio["price"] == 1119 and jio["gmp_pct"] == 21.89
     core4, _ = iw.best_match(normalize_name("Core4 Engineers BSE SME O"), entries)
     assert core4["name"] == "Core4 Engineers"
+
+
+
+def test_investorgain_api_real_response():
+    """Real data-read response captured 18 Dec 2026 (after GMP left the pages)."""
+    import datetime as dt
+    import json
+    from pathlib import Path
+
+    payload = json.loads(
+        (Path(__file__).parent / "fixtures/investorgain_api_2026-12-18.json").read_text("utf-8"))
+    rows, gmp_ok = ig.parse_api(payload)
+    assert gmp_ok and len(rows) == 7
+    by = {r["name"]: r for r in rows}
+    assert by["Anjali Labtech"]["ig_gmp"] == 275.0 and by["Anjali Labtech"]["ig_gmp_pct"] == 51.02
+    assert by["Carlsberg India"]["ig_gmp"] == 90.0
+    assert by["Harit Industries"]["exchange"] == "SME"
+    assert by["Transline Technologies"]["issue_price"] is None   # price "0" = not fixed yet
+    assert by["Sillverton Industries"]["subscription"] == "7.66x"
+    assert by["Maharaja Polyfab"]["subscription"] is None        # "-"
+    day = dt.date(2026, 12, 18)
+    assert ig.filter_rows(rows, target_date=day) == []           # both below threshold
+    assert [r["name"] for r in ig.filter_rows(rows, target_date=day, require_gmp=False)] == [
+        "Sillverton Industries", "Svatantra Microfin"]
+
+
+def test_investorgain_api_url_uses_indian_financial_year():
+    import datetime as dt
+
+    assert ig.api_url(dt.date(2026, 12, 18)).endswith("/331/1/12/2026/2026-27/0/all")
+    assert ig.api_url(dt.date(2027, 3, 31)).endswith("/331/1/3/2027/2026-27/0/all")
+    assert ig.api_url(dt.date(2027, 4, 1)).endswith("/331/1/4/2027/2027-28/0/all")
