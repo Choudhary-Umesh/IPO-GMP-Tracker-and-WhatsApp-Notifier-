@@ -149,6 +149,8 @@ def run_pipeline(args: argparse.Namespace) -> int:
         candidates = investorgain_scraper.run(target_date=run_date)
     except Exception as exc:  # noqa: BLE001
         log.exception("STEP 1 failed")
+        cause = f" (cause: {type(exc.__cause__).__name__}: {exc.__cause__})" if exc.__cause__ else ""
+        gh_annotate("error", "InvestorGain failed", f"{type(exc).__name__}: {exc}{cause}"[:900])
         message = (
             f"⚠️ IPO alert for {run_date.strftime('%d-%b-%Y')} could not be built.\n"
             f"InvestorGain could not be read: {str(exc)[:200]}\n"
